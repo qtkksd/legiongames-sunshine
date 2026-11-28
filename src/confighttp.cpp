@@ -61,6 +61,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
+#include "stream.h"
 #include "utility.h"
 #include "uuid.h"
 
@@ -4118,6 +4119,44 @@ namespace confighttp {
   }
 
   /**
+   * @brief Report whether a stream is active and how old its newest frame and input are.
+   * @details Minimal authenticated contract for the Django controller: it answers whether a
+   *          Moonlight session is attached and whether frames are still flowing. Ages are
+   *          measured on the host steady clock, so controller clock skew is irrelevant.
+   *          `last_frame_age_ms` and `last_input_age_ms` are -1 until the first frame or
+   *          input packet of the current stream, which distinguishes "not started yet" from
+   *          "stalled". The body never contains a PIN, certificate, token, or user identity.
+   * @note Deployment is overlay-only: the Django controller is the only caller. The route
+   *       reuses the existing Web UI Basic auth and must never be exposed publicly.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/stream/status| GET| null}
+   */
+  void getStreamStatus(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    const auto stream_status = stream::status();
+    const int session_count = rtsp_stream::session_count();
+
+    nlohmann::json output_tree;
+    output_tree["streaming"] = stream::is_streaming(session_count, stream_status.last_frame_age_ms);
+    output_tree["last_frame_age_ms"] = stream_status.last_frame_age_ms;
+    output_tree["last_input_age_ms"] = stream_status.last_input_age_ms;
+    output_tree["client_connected"] = session_count > 0;
+    output_tree["session_count"] = session_count;
+    output_tree["fps"] = stream_status.fps;
+    output_tree["width"] = stream_status.width;
+    output_tree["height"] = stream_status.height;
+    output_tree["codec"] = stream_status.codec;
+    send_response(response, output_tree);
+  }
+
+  /**
    * @brief Trigger an upgrade to the latest release.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -4652,6 +4691,7 @@ namespace confighttp {
     server.resource["^/api/input-block/monitor/off$"]["POST"] = monitorOff;
     server.resource["^/api/input-block/monitor/on$"]["POST"] = monitorOn;
     server.resource["^/api/health$"]["GET"] = getHealth;
+    server.resource["^/api/stream/status$"]["GET"] = getStreamStatus;
     server.resource["^/api/upgrade/status$"]["GET"] = getUpgradeStatus;
     server.resource["^/api/upgrade$"]["POST"] = doUpgrade;
     server.resource["^/api/upgrade/rollback$"]["POST"] = doUpgradeRollback;

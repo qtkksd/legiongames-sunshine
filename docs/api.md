@@ -94,6 +94,9 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 ## POST /api/restart
 @copydoc confighttp::restart()
 
+## GET /api/stream/status
+@copydoc confighttp::getStreamStatus()
+
 ## GET /api/vigembus/status
 @copydoc confighttp::getViGEmBusStatus()
 

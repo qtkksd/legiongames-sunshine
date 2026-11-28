@@ -75,6 +75,16 @@ namespace confighttp {
   void getLocale(const resp_https_t &response, const req_https_t &request);
   void getCSRFToken(const resp_https_t &response, const req_https_t &request);
 
+  /**
+   * @brief Report whether a stream is active and how old its newest frame and input are.
+   * @details Authenticated status contract for the Django controller. It never returns a
+   *          PIN, certificate, token, or user identity.
+   *
+   * @param response HTTP response object to populate.
+   * @param request HTTP request data from the client.
+   */
+  void getStreamStatus(const resp_https_t &response, const req_https_t &request);
+
   // Browse helper functions (also exposed for unit testing)
   /**
    * @brief Checks whether a directory entry qualifies as an executable file.

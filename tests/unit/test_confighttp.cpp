@@ -12,10 +12,12 @@
 
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <thread>
 
 // lib imports
@@ -307,6 +309,14 @@ protected:
                                                   const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> &request
                                                 ) {
       confighttp::browseDirectory(response, request);
+    };
+
+    // Add a route to test getStreamStatus
+    server->resource["^/stream-status-test$"]["GET"] = [](
+                                                        const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> &response,
+                                                        const std::shared_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> &request
+                                                      ) {
+      confighttp::getStreamStatus(response, request);
     };
 
     // Start server
@@ -737,6 +747,58 @@ TEST_F(ConfigHttpTest, GetLocaleReturnsJson) {
   const std::string body = response->content.string();
   ASSERT_TRUE(body.find("\"status\":true") != std::string::npos || body.find("\"status\": true") != std::string::npos);
   ASSERT_TRUE(body.find("\"locale\":\"en\"") != std::string::npos || body.find("\"locale\": \"en\"") != std::string::npos);
+}
+
+// Test: confighttp::getStreamStatus() requires authentication
+TEST_F(ConfigHttpTest, StreamStatusRequiresAuth) {
+  const auto response = client->request("GET", "/stream-status-test");
+  ASSERT_EQ(response->status_code, "401 Unauthorized");
+}
+
+// Test: confighttp::getStreamStatus() returns the minimal Django contract without secrets
+TEST_F(ConfigHttpTest, StreamStatusReturnsMinimalContract) {
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+
+  const auto response = client->request("GET", "/stream-status-test", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+
+  const auto content_type = response->header.find("Content-Type");
+  ASSERT_NE(content_type, response->header.end());
+  ASSERT_TRUE(content_type->second.find("application/json") != std::string::npos);
+
+  assert_security_headers(response);
+
+  const auto body = nlohmann::json::parse(response->content.string());
+
+  // The response must carry exactly the documented fields: no PIN, certificate,
+  // token, or user identity can leak through a new field.
+  std::set<std::string> keys;
+  for (auto it = body.cbegin(); it != body.cend(); ++it) {
+    keys.insert(it.key());
+  }
+  const std::set<std::string> expected_keys {
+    "client_connected",
+    "codec",
+    "fps",
+    "height",
+    "last_frame_age_ms",
+    "last_input_age_ms",
+    "session_count",
+    "streaming",
+    "width"
+  };
+  ASSERT_EQ(keys, expected_keys);
+
+  // No RTSP session is attached in the test process, so the contract reports
+  // an inactive stream with an unknown frame age.
+  ASSERT_TRUE(body["streaming"].is_boolean());
+  ASSERT_FALSE(body["client_connected"].get<bool>());
+  ASSERT_FALSE(body["streaming"].get<bool>());
+  ASSERT_TRUE(body["last_frame_age_ms"].is_number_integer());
+  ASSERT_EQ(body["last_frame_age_ms"].get<std::int64_t>(), -1);
+  ASSERT_TRUE(body["last_input_age_ms"].is_number_integer());
+  ASSERT_EQ(body["session_count"].get<int>(), 0);
 }
 
 /**
