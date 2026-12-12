@@ -4,6 +4,7 @@
  */
 
 // standard includes
+#include <atomic>
 #include <fstream>
 #include <future>
 #include <queue>
@@ -122,6 +123,40 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace stream {
+
+  namespace {
+    /**
+     * @brief Current steady-clock time in milliseconds since the clock epoch.
+     * @return Monotonic millisecond timestamp.
+     */
+    std::int64_t steady_now_ms() {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()
+      )
+        .count();
+    }
+
+    std::atomic<std::int64_t> last_frame_ms {0};  ///< Steady-clock time of the newest frame handed to the network sender, or 0 when unset.
+    std::atomic<std::int64_t> last_input_ms {0};  ///< Steady-clock time of the newest client input packet, or 0 when unset.
+    std::atomic<int> capture_width {0};  ///< Negotiated capture width in pixels, or 0 when no stream is running.
+    std::atomic<int> capture_height {0};  ///< Negotiated capture height in pixels, or 0 when no stream is running.
+    std::atomic<int> capture_fps {0};  ///< Negotiated capture frame rate, or 0 when no stream is running.
+    std::atomic<int> capture_format {-1};  ///< Negotiated video format (0 H.264, 1 HEVC, 2 AV1), or -1 when no stream is running.
+
+    /**
+     * @brief Clear the activity clocks and the negotiated capture shape.
+     * @details Called when a stream starts or when the last session ends, so a stale frame
+     *          timestamp can never look like an active stream.
+     */
+    void reset_status_clocks() {
+      last_frame_ms.store(0, std::memory_order_relaxed);
+      last_input_ms.store(0, std::memory_order_relaxed);
+      capture_width.store(0, std::memory_order_relaxed);
+      capture_height.store(0, std::memory_order_relaxed);
+      capture_fps.store(0, std::memory_order_relaxed);
+      capture_format.store(-1, std::memory_order_relaxed);
+    }
+  }  // namespace
 
   /**
    * @brief Enumerates supported socket options.
@@ -1561,6 +1596,9 @@ namespace stream {
       }
 
       input::passthrough(session->input, std::move(plaintext));
+
+      // Refresh the input activity clock read by the authenticated stream-status API.
+      last_input_ms.store(steady_now_ms(), std::memory_order_relaxed);
     });
 
     server->map(packetTypes[IDX_MIC_OPUS_DATA], [](session_t *session, const std::string_view &payload) {
@@ -1798,6 +1836,9 @@ namespace stream {
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
         input::passthrough(session->input, std::move(plaintext));
+
+        // Refresh the input activity clock read by the authenticated stream-status API.
+        last_input_ms.store(steady_now_ms(), std::memory_order_relaxed);
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -2051,6 +2092,10 @@ namespace stream {
       if (shutdown_event->peek()) {
         break;
       }
+
+      // A frame is being handed to the network sender; refresh the activity clock read
+      // by the authenticated stream-status API.
+      last_frame_ms.store(steady_now_ms(), std::memory_order_relaxed);
 
       frame_network_latency_logger.first_point_now();
 
@@ -2742,6 +2787,10 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
+        // Stop advertising frame/input activity and a capture shape, so a stale
+        // timestamp can never look like an active stream.
+        reset_status_clocks();
+
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -2790,6 +2839,15 @@ namespace stream {
       session.audio.peer.port(0);
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
+      // Reset the activity clocks and publish the negotiated capture shape for the
+      // authenticated stream-status API. Phase 1 runs at most one session, so a
+      // process-wide clock is sufficient.
+      reset_status_clocks();
+      capture_width.store(session.config.monitor.width, std::memory_order_relaxed);
+      capture_height.store(session.config.monitor.height, std::memory_order_relaxed);
+      capture_fps.store(session.config.monitor.framerate, std::memory_order_relaxed);
+      capture_format.store(session.config.monitor.videoFormat, std::memory_order_relaxed);
 
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
@@ -2896,4 +2954,31 @@ namespace stream {
       return session;
     }
   }  // namespace session
+
+  status_t status() {
+    const auto now = steady_now_ms();
+
+    status_t snapshot;
+    snapshot.last_frame_age_ms = activity_age_ms(last_frame_ms.load(std::memory_order_relaxed), now);
+    snapshot.last_input_age_ms = activity_age_ms(last_input_ms.load(std::memory_order_relaxed), now);
+    snapshot.width = capture_width.load(std::memory_order_relaxed);
+    snapshot.height = capture_height.load(std::memory_order_relaxed);
+    snapshot.fps = capture_fps.load(std::memory_order_relaxed);
+
+    switch (capture_format.load(std::memory_order_relaxed)) {
+      case 0:
+        snapshot.codec = "h264";
+        break;
+      case 1:
+        snapshot.codec = "hevc";
+        break;
+      case 2:
+        snapshot.codec = "av1";
+        break;
+      default:
+        break;
+    }
+
+    return snapshot;
+  }
 }  // namespace stream
