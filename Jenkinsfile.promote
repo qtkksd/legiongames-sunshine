@@ -1,0 +1,55 @@
+// Manual Sunshine promotion job.
+// Promotes a tagged build from staging/legacy commits/pkgs into the production
+// stable layout (/pkgs/sunshine/<tag>, versions.json, latest symlink).
+// Requires manual Jenkins input approval before mutating production.
+// No macOS stages.
+pipeline {
+  agent { label 'controller' }
+  options { timestamps(); disableConcurrentBuilds() }
+  parameters {
+    string(name: 'TAG', defaultValue: '',
+      description: 'Tag to promote (e.g. v1.2.21). Leave empty to promote the highest tagged release with available artifacts.')
+  }
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+    stage('Resolve promotion candidate') {
+      steps {
+        script {
+          def want = (params.TAG ?: '').trim()
+          def res = withEnv(["PROMOTE_WANT=${want}"]) {
+            sh(script: 'bash scripts/ci/sunshine_pkgs.sh resolve-promote "$PROMOTE_WANT" || true', returnStdout: true)
+          }
+          res = res.trim()
+          if (!res) {
+            error "No tagged artifacts available to promote (TAG='${want}')."
+          }
+          def parts = res.split(/\|/)
+          if (parts.length < 4) { error "Unexpected promote resolution: ${res}" }
+          env.PROMOTE_TAG = parts[0]
+          env.PROMOTE_COMMIT_FULL = parts[1]
+          env.PROMOTE_COMMIT_SHORT = parts[2]
+          env.PROMOTE_SOURCE = parts[3]
+          echo "Resolved promote candidate: tag=${env.PROMOTE_TAG} commit=${env.PROMOTE_COMMIT_SHORT} source=${env.PROMOTE_SOURCE}"
+        }
+      }
+    }
+    stage('Approve production promotion') {
+      steps {
+        timeout(time: 72, unit: 'HOURS') {
+          input message: "Approve Sunshine PRODUCTION promotion of ${env.PROMOTE_TAG} (commit ${env.PROMOTE_COMMIT_SHORT}) from ${env.PROMOTE_SOURCE} to /pkgs/sunshine/${env.PROMOTE_TAG} + versions.json + latest?",
+                ok: 'Approve production promotion'
+        }
+      }
+    }
+    stage('Promote to stable') {
+      steps {
+        sh '''#!/bin/bash
+set -euo pipefail
+bash scripts/ci/sunshine_pkgs.sh promote "$PROMOTE_TAG" "$PROMOTE_SOURCE"
+'''
+      }
+    }
+  }
+}

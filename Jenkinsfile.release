@@ -1,65 +1,45 @@
+// Manual Sunshine release job (highest tagged release -> production stable).
+// Preserved for the existing sunshine-release job; use Jenkinsfile.promote for
+// an explicit tag. Always requires manual Jenkins input approval before any
+// production mutation (manifest rewrite, versions.json, latest symlink).
+// No macOS stages.
 pipeline {
   agent { label 'controller' }
-  options { timestamps() }
+  options { timestamps(); disableConcurrentBuilds() }
   stages {
-    stage('Promote highest tagged release to stable') {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+    stage('Resolve highest tagged release') {
+      steps {
+        script {
+          def res = sh(script: 'bash scripts/ci/sunshine_pkgs.sh resolve-promote || true', returnStdout: true).trim()
+          if (!res) {
+            error 'No tagged artifacts available to promote.'
+          }
+          def parts = res.split(/\|/)
+          if (parts.length < 4) { error "Unexpected promote resolution: ${res}" }
+          env.PROMOTE_TAG = parts[0]
+          env.PROMOTE_COMMIT_FULL = parts[1]
+          env.PROMOTE_COMMIT_SHORT = parts[2]
+          env.PROMOTE_SOURCE = parts[3]
+          echo "Resolved promote candidate: tag=${env.PROMOTE_TAG} commit=${env.PROMOTE_COMMIT_SHORT} source=${env.PROMOTE_SOURCE}"
+        }
+      }
+    }
+    stage('Approve production promotion') {
+      steps {
+        timeout(time: 72, unit: 'HOURS') {
+          input message: "Approve Sunshine PRODUCTION promotion of highest tagged release ${env.PROMOTE_TAG} (commit ${env.PROMOTE_COMMIT_SHORT}) from ${env.PROMOTE_SOURCE} to /pkgs/sunshine/${env.PROMOTE_TAG} + versions.json + latest?",
+                ok: 'Approve production promotion'
+        }
+      }
+    }
+    stage('Promote to stable') {
       steps {
         sh '''#!/bin/bash
 set -euo pipefail
-PAT=$(bao-get github GITHUB_API_PAT)
-REPO="https://x-access-token:${PAT}@github.com/qtkksd/legiongames-sunshine.git"
-BASE=/pkgs/sunshine
-EXE=Sunshine-Windows-AMD64-installer.exe
-tags=$(mktemp); cand=$(mktemp)
-git ls-remote --tags --refs "$REPO" 'refs/tags/v*' | sed 's#refs/tags/##' | awk '{print $2" "$1}' > "$tags"
-while read -r tag sha; do
-  [ -n "${tag:-}" ] || continue
-  case "$tag" in v[0-9]*.[0-9]*.[0-9]*) ;; *) continue;; esac
-  sha7=$(printf '%s' "$sha" | cut -c1-7)
-  if [ -f "$BASE/commits/$sha7/$EXE" ]; then src="$BASE/commits/$sha7"
-  elif [ -f "$BASE/$tag/$EXE" ]; then src="$BASE/$tag"
-  else continue; fi
-  printf '%s|%s|%s|%s\n' "$tag" "$sha" "$sha7" "$src" >> "$cand"
-done < "$tags"
-if [ ! -s "$cand" ]; then echo "no tagged artifacts available yet"; exit 0; fi
-pick=$(sort -t'|' -k1,1V "$cand" | tail -1)
-tag=$(printf '%s' "$pick" | cut -d'|' -f1)
-sha=$(printf '%s' "$pick" | cut -d'|' -f2)
-sha7=$(printf '%s' "$pick" | cut -d'|' -f3)
-src=$(printf '%s' "$pick" | cut -d'|' -f4)
-if [ -L "$BASE/latest" ] && [ "$(readlink "$BASE/latest")" = "$tag" ] && [ -f "$BASE/$tag/manifest.json" ]; then
-  echo "stable already at $tag; nothing to do"; exit 0
-fi
-echo "promote $tag (commit $sha7) from $src"
-if [ "$src" != "$BASE/$tag" ]; then
-  rm -rf "$BASE/$tag.tmp"; cp -a "$src" "$BASE/$tag.tmp"; rm -rf "$BASE/$tag"; mv -T "$BASE/$tag.tmp" "$BASE/$tag"
-fi
-ver=${tag#v}
-h=$(sha256sum "$BASE/$tag/$EXE" | cut -d' ' -f1)
-sz=$(stat -c %s "$BASE/$tag/$EXE")
-build=$(jq -r '.build // 0' "$BASE/$tag/manifest.json" 2>/dev/null || echo 0)
-ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-# Immutable per-version artifact URL: a versioned manifest must reference the exact
-# bytes for THAT version, never the mutable "latest" symlink (else latest can move
-# between the manifest read and the download -> sha256 mismatch / TOCTOU).
-ASSET_URL="https://pkgs.legiongames.ru/sunshine/$tag/$EXE"
-jq -n --arg ver "$ver" --arg tag "$tag" --arg sha "$sha7" --arg full "$sha" --argjson build "$build" --arg h "$h" --argjson sz "$sz" --arg ts "$ts" --arg url "$ASSET_URL" \
-  '{version:$ver,tag:$tag,commit:$sha,commit_full:$full,build:$build,channel:"stable",min_supported:"0.0.0",released_at:$ts,assets:{windows:{url:$url,sha256:$h,size:$sz}}}' \
-  > "$BASE/$tag/manifest.json"
-echo "$sha7" > "$BASE/$tag/version"
-# Append-only release index so clients can list available versions / pick a
-# rollback target without scraping the directory (nginx has no autoindex here).
-IDX="$BASE/versions.json"
-entry=$(jq -n --arg ver "$ver" --arg tag "$tag" --arg sha "$sha7" --arg full "$sha" --argjson build "$build" --arg ts "$ts" \
-  '{version:$ver,tag:$tag,commit:$sha,commit_full:$full,build:$build,released_at:$ts}')
-if [ -f "$IDX" ]; then
-  tmp=$(mktemp)
-  jq --argjson e "$entry" 'map(select(.tag != $e.tag)) + [$e] | sort_by(.build)' "$IDX" > "$tmp" && mv "$tmp" "$IDX"
-else
-  jq -n --argjson e "$entry" '[$e]' > "$IDX"
-fi
-( cd "$BASE" && ln -sfn "$tag" latest.new && mv -T latest.new latest )
-echo "stable latest -> $tag"
+bash scripts/ci/sunshine_pkgs.sh promote "$PROMOTE_TAG" "$PROMOTE_SOURCE"
 '''
       }
     }

@@ -1,0 +1,50 @@
+// Manual Sunshine production rollback job.
+// Validates the target release manifest and asset checksums, then requires
+// manual Jenkins input approval before atomically repointing /pkgs/sunshine/latest.
+// Does not delete newer releases; versions.json remains append-only.
+// No macOS stages.
+pipeline {
+  agent { label 'controller' }
+  options { timestamps(); disableConcurrentBuilds() }
+  parameters {
+    string(name: 'TARGET', defaultValue: '',
+      description: 'Existing production release tag to roll back to (e.g. v1.2.20).')
+  }
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+    stage('Validate rollback target') {
+      steps {
+        script {
+          def target = (params.TARGET ?: '').trim()
+          if (!target) { error 'TARGET parameter is required.' }
+          def out = withEnv(["ROLLBACK_WANT=${target}"]) {
+            sh(script: 'bash scripts/ci/sunshine_pkgs.sh validate-rollback "$ROLLBACK_WANT"', returnStdout: true)
+          }
+          out = out.trim()
+          echo out
+          def m = (out =~ /rollback target:\s*(\S+)/)
+          if (!m.find()) { error "Could not resolve rollback target from: ${out}" }
+          env.ROLLBACK_TARGET = m.group(1)
+        }
+      }
+    }
+    stage('Approve production rollback') {
+      steps {
+        timeout(time: 72, unit: 'HOURS') {
+          input message: "Approve Sunshine PRODUCTION rollback: repoint /pkgs/sunshine/latest to ${env.ROLLBACK_TARGET}?",
+                ok: 'Approve production rollback'
+        }
+      }
+    }
+    stage('Roll back latest') {
+      steps {
+        sh '''#!/bin/bash
+set -euo pipefail
+bash scripts/ci/sunshine_pkgs.sh rollback "$ROLLBACK_TARGET"
+'''
+      }
+    }
+  }
+}
